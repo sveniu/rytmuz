@@ -4,6 +4,8 @@ import threading
 import socket
 import json
 import logging
+import time
+from collections import deque
 from pathlib import Path
 from typing import Optional, Callable
 
@@ -84,12 +86,19 @@ class AudioPlayer:
         except subprocess.TimeoutExpired:
             raise Exception("yt-dlp timed out")
 
-    def play(self, video_id: str, on_end: Optional[Callable] = None) -> None:
+    def play(
+        self,
+        video_id: str,
+        on_end: Optional[Callable] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+    ) -> None:
         """Start playing audio.
 
         Args:
             video_id: YouTube video ID to play
-            on_end: Optional callback when playback ends
+            on_end: Optional callback when playback ends normally
+            on_error: Optional callback invoked with a message if mpv fails
+                (exits non-zero, or dies within a few seconds of starting)
         """
         # Stop current playback if any
         self.stop()
@@ -121,19 +130,26 @@ class AudioPlayer:
                 "--no-video",
                 "--audio-display=no",
                 "--network-timeout=5",
+                # Don't let a user ~/.config/mpv/mpv.conf change behaviour,
+                # and keep error/warning messages flowing to stderr so the
+                # monitor thread can capture the reason for any failure.
+                "--no-config",
+                "--msg-level=all=warn",
                 f"--input-ipc-client=fd://{mpv_fd}",
                 f"--loop={'inf' if self.repeat_enabled else 'no'}",
                 audio_url
             ]
             logger.debug(f"Starting mpv: {' '.join(mpv_cmd)}")
 
-            self.mpv_process = subprocess.Popen(
+            process = subprocess.Popen(
                 mpv_cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 pass_fds=(mpv_fd,)
             )
+            self.mpv_process = process
+            started_at = time.monotonic()
 
             # Close mpv's socket end in our process (mpv inherited it)
             self._mpv_socket.close()
@@ -142,35 +158,51 @@ class AudioPlayer:
             self.current_video_id = video_id
             self.is_playing = True
 
-            # Monitor stderr and exit code
-            def monitor_mpv():
-                if not self.mpv_process or not self.mpv_process.stderr:
-                    return
+            # Monitor stderr and exit code. Bind the process and video_id as
+            # locals so a rapid restart (which reassigns self.mpv_process)
+            # can't make us wait on, or report, the wrong process.
+            def monitor_mpv(proc=process, vid=video_id):
+                # Keep the last few stderr lines so we can report the reason
+                # a failing mpv gives, without spamming the log while healthy.
+                stderr_tail: deque = deque(maxlen=10)
+                if proc.stderr:
+                    for line in proc.stderr:
+                        line = line.strip()
+                        if line:
+                            stderr_tail.append(line)
+                            logger.debug(f"mpv stderr [{vid}]: {line}")
 
-                # Read all stderr output
-                for line in self.mpv_process.stderr:
-                    line = line.strip()
-                    if line:
-                        logger.info(f"mpv stderr: {line}")
+                exit_code = proc.wait()
+                ran_for = time.monotonic() - started_at
+                reason = " | ".join(stderr_tail) if stderr_tail else "(no stderr output)"
 
-                # Wait for process to exit and log exit code
-                exit_code = self.mpv_process.wait()
-                logger.info(f"mpv exited with code {exit_code} (video_id={self.current_video_id})")
+                # Treat a non-zero exit, or a near-instant exit, as a failure
+                # worth surfacing. A clean end-of-track exits 0 after playing.
+                failed = exit_code != 0 or ran_for < 2.0
 
-                self.is_playing = False
+                # Only clear state / fire callbacks if this is still the
+                # current process (a newer play() may have superseded us).
+                is_current = self.mpv_process is proc
 
-                # Call end callback if provided
-                if on_end:
-                    on_end()
+                if failed:
+                    logger.warning(
+                        f"mpv failed for {vid}: exit={exit_code}, "
+                        f"ran={ran_for:.1f}s, reason: {reason}"
+                    )
+                    if is_current and on_error:
+                        on_error(reason)
+                else:
+                    logger.info(
+                        f"mpv exited cleanly for {vid}: code={exit_code}, "
+                        f"ran={ran_for:.1f}s"
+                    )
+
+                if is_current:
+                    self.is_playing = False
+                    if not failed and on_end:
+                        on_end()
 
             threading.Thread(target=monitor_mpv, daemon=True).start()
-
-            # Give mpv a moment to start, then check if it's still running
-            import time
-            time.sleep(0.1)
-            poll_result = self.mpv_process.poll()
-            if poll_result is not None:
-                logger.error(f"mpv exited immediately with code {poll_result}")
 
         except Exception as e:
             raise Exception(f"Failed to start playback: {e}")

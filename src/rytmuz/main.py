@@ -637,7 +637,14 @@ class RytmuzApp(App):
             log_msg("Thumbnail displayed")
 
             log_msg("Starting mpv playback")
-            self.player.play(video_id)
+
+            def on_playback_error(reason: str):
+                log_msg(f"Playback failed (video_id={video_id}): {reason}")
+                self.call_from_thread(
+                    update_status, _("error", error=reason)
+                )
+
+            self.player.play(video_id, on_error=on_playback_error)
             self.call_from_thread(update_status, _("playing_title", title=title))
             log_msg("Playback started successfully")
 
