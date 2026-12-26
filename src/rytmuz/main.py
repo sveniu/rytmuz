@@ -447,7 +447,7 @@ class RytmuzApp(App):
     @work(thread=True)
     def load_recent_songs(self) -> None:
         """Load and display recent songs with thumbnails."""
-        recent_songs = self.history.get_recent(20)
+        recent_songs = self.history.get_recent()
 
         if not recent_songs:
             def add_no_songs():
@@ -506,7 +506,7 @@ class RytmuzApp(App):
 
         # Initialize play history
         self.history = PlayHistory()
-        self.log(f"Play history loaded: {len(self.history.get_recent(50))} songs")
+        self.log(f"Play history loaded: {len(self.history.get_recent())} songs")
 
         # Show recent tracks on startup (or empty state if no history)
         self.action_show_recent()

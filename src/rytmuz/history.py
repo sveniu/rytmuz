@@ -1,10 +1,13 @@
 """Track recently played songs."""
 import json
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict
 from platformdirs import user_cache_dir
+
+logger = logging.getLogger(__name__)
 
 
 # XDG-compliant cache directory
@@ -12,14 +15,32 @@ from platformdirs import user_cache_dir
 DEFAULT_CACHE_ROOT = os.environ.get("RYTMUZ_CACHE_DIR") or user_cache_dir("rytmuz")
 
 
+def _env_int(name: str, default: int) -> int:
+    """Read a positive integer from the environment, falling back on default."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(f"Ignoring invalid {name}={raw!r}; using {default}")
+        return default
+    if value <= 0:
+        logger.warning(f"Ignoring non-positive {name}={raw!r}; using {default}")
+        return default
+    return value
+
+
 class PlayHistory:
     """Manage play history for recent songs."""
 
-    def __init__(self, history_file: str | None = None):
+    def __init__(self, history_file: str | None = None, max_entries: int | None = None):
         """Initialize play history.
 
         Args:
             history_file: Path to the history JSON file (defaults to XDG cache dir)
+            max_entries: How many recent songs to keep and show (default 50, or
+                RYTMUZ_RECENT_COUNT)
         """
         if history_file is None:
             cache_dir = Path(DEFAULT_CACHE_ROOT)
@@ -27,6 +48,10 @@ class PlayHistory:
             history_file = str(cache_dir / "history.json")
 
         self.history_file = history_file
+        self.max_entries = (
+            max_entries if max_entries is not None
+            else _env_int("RYTMUZ_RECENT_COUNT", 50)
+        )
         self.history: List[Dict] = []
         self.load()
 
@@ -67,18 +92,19 @@ class PlayHistory:
         # Add to beginning
         self.history.insert(0, entry)
 
-        # Keep only last 50
-        self.history = self.history[:50]
+        # Keep only the most recent entries
+        self.history = self.history[:self.max_entries]
 
         self.save()
 
-    def get_recent(self, count: int = 20) -> List[Dict]:
+    def get_recent(self, count: int | None = None) -> List[Dict]:
         """Get recent songs.
 
         Args:
-            count: Number of recent songs to return
+            count: Number of recent songs to return; defaults to max_entries.
 
         Returns:
             List of recent song dictionaries
         """
-        return self.history[:count]
+        limit = self.max_entries if count is None else count
+        return self.history[:limit]

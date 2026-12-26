@@ -96,6 +96,25 @@ By default, rytmuz uses yt-dlp for searching, which provides basic keyword-based
 - **Recent songs**: Click the ⏱ Recent button or press Ctrl+R
 - **Quit**: Press Ctrl+C
 
+## Configuration
+
+These optional environment variables tune behavior:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `YOUTUBE_API_KEY` | _(unset)_ | YouTube Data API key; falls back to yt-dlp search if unset |
+| `RYTMUZ_RECENT_COUNT` | `50` | How many recently played songs to keep and show |
+| `RYTMUZ_CACHE_MAX_FILES` | `100` | Maximum number of downloaded audio files to cache |
+| `RYTMUZ_CACHE_MAX_SIZE_MB` | `500` | Maximum total size of the audio cache, in megabytes |
+| `RYTMUZ_CACHE_DIR` | XDG cache dir | Where cache and history are stored |
+
+```bash
+# e.g. a longer recent list and a bigger audio cache
+export RYTMUZ_RECENT_COUNT=150
+export RYTMUZ_CACHE_MAX_FILES=400
+export RYTMUZ_CACHE_MAX_SIZE_MB=4000
+```
+
 ## Design Decisions
 
 - **No queueing**: Immediate playback on selection (may add later)

@@ -15,6 +15,22 @@ logger = logging.getLogger(__name__)
 DEFAULT_CACHE_ROOT = os.environ.get("RYTMUZ_CACHE_DIR") or user_cache_dir("rytmuz")
 
 
+def _env_int(name: str, default: int) -> int:
+    """Read a positive integer from the environment, falling back on default."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(f"Ignoring invalid {name}={raw!r}; using {default}")
+        return default
+    if value <= 0:
+        logger.warning(f"Ignoring non-positive {name}={raw!r}; using {default}")
+        return default
+    return value
+
+
 class SearchCache:
     """Cache YouTube search results to reduce API quota usage."""
 
@@ -344,18 +360,24 @@ class AudioFileCache:
     def __init__(
         self,
         cache_dir: str | None = None,
-        max_size_mb: int = 500,
-        max_files: int = 100
+        max_size_mb: int | None = None,
+        max_files: int | None = None
     ):
         """Initialize audio file cache.
 
         Args:
             cache_dir: Directory to store cached audio files (defaults to XDG cache dir/audio)
-            max_size_mb: Maximum cache size in megabytes
-            max_files: Maximum number of files to cache
+            max_size_mb: Maximum cache size in megabytes (default 500, or
+                RYTMUZ_CACHE_MAX_SIZE_MB)
+            max_files: Maximum number of files to cache (default 100, or
+                RYTMUZ_CACHE_MAX_FILES)
         """
         if cache_dir is None:
             cache_dir = str(Path(DEFAULT_CACHE_ROOT) / "audio")
+        if max_size_mb is None:
+            max_size_mb = _env_int("RYTMUZ_CACHE_MAX_SIZE_MB", 500)
+        if max_files is None:
+            max_files = _env_int("RYTMUZ_CACHE_MAX_FILES", 100)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.metadata_file = self.cache_dir / "metadata.json"
