@@ -74,17 +74,20 @@ class AudioPlayer:
         thread (the app shows "Loading..." meanwhile). Raises on download
         failure; mpv runtime failures are reported via ``on_error``.
 
+        Any currently playing track keeps playing during the download and is
+        only stopped once the next track is ready, so there is no silent gap
+        between songs (and a failed next-song download leaves the current one
+        playing).
+
         Args:
             video_id: YouTube video ID to play
             on_end: Optional callback when playback ends normally
             on_error: Optional callback invoked with a message if mpv fails
                 (exits non-zero, or dies within a few seconds of starting)
         """
-        # Stop current playback if any
-        self.stop()
-
-        # Obtain a local file: cache hit, or download with yt-dlp. Download
-        # errors propagate to the caller (which shows them in the UI).
+        # Obtain a local file first -- cache hit, or download with yt-dlp --
+        # WITHOUT stopping the current track, so it keeps playing meanwhile.
+        # Download errors propagate here, before the current track is stopped.
         cached_file = self.file_cache.get_path(video_id)
         if cached_file:
             source = str(cached_file)
@@ -92,6 +95,9 @@ class AudioPlayer:
         else:
             source = self._download_to_cache(video_id)
             logger.info(f"Playing downloaded file: {video_id}, path={source}")
+
+        # The next track is ready: now stop the current one and swap in.
+        self.stop()
 
         try:
             # New socketpair per mpv instance.
