@@ -1,4 +1,12 @@
-"""Audio playback using yt-dlp and mpv."""
+"""Audio playback using yt-dlp (as the downloader) and mpv (as the player).
+
+yt-dlp must be the thing that fetches the audio bytes. YouTube's
+``videoplayback`` URLs increasingly require yt-dlp's full download machinery
+(client selection, nsig, PO tokens); a bare HTTP GET from mpv/ffmpeg -- even
+with the right User-Agent -- gets HTTP 403. So we download the track to a local
+cache file with yt-dlp first, then hand mpv the finished local file, which
+plays and seeks reliably. The download doubles as the replay cache.
+"""
 import subprocess
 import threading
 import socket
@@ -9,9 +17,12 @@ from collections import deque
 from pathlib import Path
 from typing import Optional, Callable
 
-from .cache import AudioCache, AudioFileCache
+from .cache import AudioFileCache
 
 logger = logging.getLogger(__name__)
+
+# Cap on how long we wait for a single track to download before giving up.
+_DOWNLOAD_TIMEOUT = 300
 
 
 class AudioPlayer:
@@ -24,67 +35,32 @@ class AudioPlayer:
         self.is_playing: bool = False
         self.repeat_enabled: bool = True  # Repeat enabled by default
 
-        # Create socketpair for IPC with mpv
-        # This bypasses snap filesystem restrictions since no path is needed
+        # IPC with mpv over a socketpair. Using an inherited fd (rather than a
+        # path) sidesteps snap filesystem restrictions.
         self._ipc_socket: Optional[socket.socket] = None
         self._mpv_socket: Optional[socket.socket] = None
+        # Serialize request/reply IPC so concurrent callers each get their own
+        # reply off the shared socket.
+        self._ipc_lock = threading.Lock()
+        self._ipc_buf = b""
+        self._req_id = 0
         self._create_socketpair()
 
-        self.cache = AudioCache()
         self.file_cache = AudioFileCache()
 
     def _create_socketpair(self):
         """Create a new socketpair for IPC communication."""
-        # Close existing sockets if any
-        if self._ipc_socket:
-            try:
-                self._ipc_socket.close()
-            except Exception:
-                pass
-        if self._mpv_socket:
-            try:
-                self._mpv_socket.close()
-            except Exception:
-                pass
+        for sock in (self._ipc_socket, self._mpv_socket):
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
-        # Create new socketpair
-        self._ipc_socket, self._mpv_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-
-    def get_audio_url(self, video_id: str) -> str:
-        """Get the direct audio URL using yt-dlp with caching.
-
-        Args:
-            video_id: YouTube video ID
-
-        Returns:
-            Direct audio stream URL
-        """
-        # Check cache first
-        cached_url = self.cache.get(video_id)
-        if cached_url:
-            return cached_url
-
-        # Fetch from yt-dlp
-        youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-
-        try:
-            result = subprocess.run(
-                ["yt-dlp", "-g", "-f", "bestaudio", youtube_url],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=15
-            )
-            url = result.stdout.strip()
-
-            # Cache the URL
-            self.cache.set(video_id, url)
-
-            return url
-        except subprocess.CalledProcessError as e:
-            raise Exception(f"yt-dlp failed: {e.stderr}")
-        except subprocess.TimeoutExpired:
-            raise Exception("yt-dlp timed out")
+        self._ipc_socket, self._mpv_socket = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_STREAM
+        )
+        self._ipc_buf = b""
 
     def play(
         self,
@@ -92,7 +68,11 @@ class AudioPlayer:
         on_end: Optional[Callable] = None,
         on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
-        """Start playing audio.
+        """Download (if needed) and start playing audio.
+
+        Blocks while the track downloads, so callers should run this off the UI
+        thread (the app shows "Loading..." meanwhile). Raises on download
+        failure; mpv runtime failures are reported via ``on_error``.
 
         Args:
             video_id: YouTube video ID to play
@@ -103,41 +83,32 @@ class AudioPlayer:
         # Stop current playback if any
         self.stop()
 
+        # Obtain a local file: cache hit, or download with yt-dlp. Download
+        # errors propagate to the caller (which shows them in the UI).
+        cached_file = self.file_cache.get_path(video_id)
+        if cached_file:
+            source = str(cached_file)
+            logger.info(f"Playing from cache: {video_id}, path={source}")
+        else:
+            source = self._download_to_cache(video_id)
+            logger.info(f"Playing downloaded file: {video_id}, path={source}")
+
         try:
-            # Check for cached audio file first
-            cached_file = self.file_cache.get_path(video_id)
-
-            if cached_file:
-                # Use cached file - instant playback!
-                audio_url = str(cached_file)
-                file_exists = cached_file.exists() if hasattr(cached_file, 'exists') else Path(audio_url).exists()
-                logger.info(f"Playing from cache: {video_id}, path={audio_url}, exists={file_exists}")
-            else:
-                # Stream from URL and download in background
-                audio_url = self.get_audio_url(video_id)
-                logger.info(f"Streaming {video_id}, starting background download")
-                # Start background download
-                self._download_audio_background(video_id)
-
-            # Create new socketpair for this mpv instance
+            # New socketpair per mpv instance.
             self._create_socketpair()
-
-            # Start mpv with IPC for control using socketpair
-            # Capture stderr to diagnose intermittent audio issues
             mpv_fd = self._mpv_socket.fileno()
+
             mpv_cmd = [
                 "mpv",
                 "--no-video",
                 "--audio-display=no",
-                "--network-timeout=5",
-                # Don't let a user ~/.config/mpv/mpv.conf change behaviour,
-                # and keep error/warning messages flowing to stderr so the
-                # monitor thread can capture the reason for any failure.
+                # Ignore any user mpv.conf, and keep warnings/errors on stderr
+                # so the monitor thread can report the reason for a failure.
                 "--no-config",
                 "--msg-level=all=warn",
                 f"--input-ipc-client=fd://{mpv_fd}",
                 f"--loop={'inf' if self.repeat_enabled else 'no'}",
-                audio_url
+                source,
             ]
             logger.debug(f"Starting mpv: {' '.join(mpv_cmd)}")
 
@@ -146,7 +117,7 @@ class AudioPlayer:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
-                pass_fds=(mpv_fd,)
+                pass_fds=(mpv_fd,),
             )
             self.mpv_process = process
             started_at = time.monotonic()
@@ -176,15 +147,23 @@ class AudioPlayer:
                 ran_for = time.monotonic() - started_at
                 reason = " | ".join(stderr_tail) if stderr_tail else "(no stderr output)"
 
-                # Treat a non-zero exit, or a near-instant exit, as a failure
-                # worth surfacing. A clean end-of-track exits 0 after playing.
-                failed = exit_code != 0 or ran_for < 2.0
+                # A stop/song-switch/quit terminates mpv with a signal, which
+                # looks like a non-zero exit; that is expected, not a failure.
+                intentional = getattr(proc, "_intentional_stop", False)
+
+                # Otherwise treat a non-zero exit, or a near-instant exit, as a
+                # failure worth surfacing. A clean end-of-track exits 0.
+                failed = not intentional and (exit_code != 0 or ran_for < 2.0)
 
                 # Only clear state / fire callbacks if this is still the
                 # current process (a newer play() may have superseded us).
                 is_current = self.mpv_process is proc
 
-                if failed:
+                if intentional:
+                    logger.debug(
+                        f"mpv stopped for {vid}: exit={exit_code}, ran={ran_for:.1f}s"
+                    )
+                elif failed:
                     logger.warning(
                         f"mpv failed for {vid}: exit={exit_code}, "
                         f"ran={ran_for:.1f}s, reason: {reason}"
@@ -207,9 +186,55 @@ class AudioPlayer:
         except Exception as e:
             raise Exception(f"Failed to start playback: {e}")
 
+    def _download_to_cache(self, video_id: str) -> str:
+        """Download a track's audio with yt-dlp and store it in the cache.
+
+        Returns the path to the cached file. Raises on failure.
+        """
+        temp_file = self.file_cache.cache_dir / f"{video_id}.tmp.m4a"
+        temp_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_file.unlink(missing_ok=True)
+
+        youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+        logger.info(f"Downloading audio for {video_id}")
+
+        try:
+            result = subprocess.run(
+                [
+                    "yt-dlp",
+                    "-f", "bestaudio",
+                    "--concurrent-fragments", "4",
+                    "-o", str(temp_file),
+                    youtube_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_DOWNLOAD_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            temp_file.unlink(missing_ok=True)
+            raise Exception("Download timed out")
+
+        if result.returncode != 0 or not temp_file.exists():
+            temp_file.unlink(missing_ok=True)
+            detail = (result.stderr or "").strip().splitlines()
+            reason = detail[-1] if detail else f"exit code {result.returncode}"
+            raise Exception(f"yt-dlp failed: {reason}")
+
+        # Promote into the cache (renames temp_file to <id>.m4a).
+        self.file_cache.set(video_id, temp_file)
+        cached_path = self.file_cache.cache_dir / f"{video_id}.m4a"
+        if not cached_path.exists():
+            raise Exception("Cached file missing after download")
+        logger.info(f"Audio cached: {video_id}")
+        return str(cached_path)
+
     def stop(self) -> None:
         """Stop current playback."""
         if self.mpv_process:
+            # Mark the stop as intentional so the monitor thread doesn't report
+            # the resulting signal exit as a playback failure.
+            self.mpv_process._intentional_stop = True
             self.mpv_process.terminate()
             try:
                 self.mpv_process.wait(timeout=2)
@@ -217,7 +242,6 @@ class AudioPlayer:
                 self.mpv_process.kill()
             self.mpv_process = None
 
-        # Close IPC socket
         if self._ipc_socket:
             try:
                 self._ipc_socket.close()
@@ -230,8 +254,7 @@ class AudioPlayer:
 
     def toggle_pause(self) -> None:
         """Toggle pause/play state."""
-        if self.mpv_process:
-            self._send_command(["cycle", "pause"])
+        self._ipc_request(["cycle", "pause"], timeout=0.5)
 
     def seek(self, seconds: int) -> None:
         """Seek forward or backward.
@@ -239,8 +262,7 @@ class AudioPlayer:
         Args:
             seconds: Number of seconds to seek (positive or negative)
         """
-        if self.mpv_process:
-            self._send_command(["seek", seconds])
+        self._ipc_request(["seek", seconds], timeout=0.5)
 
     def adjust_volume(self, amount: int) -> None:
         """Adjust volume.
@@ -248,8 +270,7 @@ class AudioPlayer:
         Args:
             amount: Amount to adjust (positive or negative)
         """
-        if self.mpv_process:
-            self._send_command(["add", "volume", amount])
+        self._ipc_request(["add", "volume", amount], timeout=0.5)
 
     def set_repeat(self, enabled: bool) -> None:
         """Set repeat mode.
@@ -258,111 +279,58 @@ class AudioPlayer:
             enabled: True to enable repeat, False to disable
         """
         self.repeat_enabled = enabled
-        if self.mpv_process:
-            # Set mpv's loop property: inf for infinite loop, no for no loop
-            loop_value = "inf" if enabled else "no"
-            self._send_command(["set_property", "loop", loop_value])
+        loop_value = "inf" if enabled else "no"
+        self._ipc_request(["set_property", "loop", loop_value], timeout=0.5)
 
-    def _send_command(self, command: list) -> None:
-        """Send command to mpv via IPC using socketpair.
+    def _ipc_request(self, command: list, timeout: float = 1.0) -> Optional[dict]:
+        """Send an IPC command and return mpv's matching reply (or None).
 
-        Args:
-            command: MPV command as a list (e.g., ["seek", 10] or ["cycle", "pause"])
+        Replies are correlated by ``request_id`` and asynchronous events are
+        skipped, so concurrent callers each get their own reply. Fire-and-forget
+        callers can ignore the return value; the reply is still drained to keep
+        the buffer coherent.
         """
-        if not self._ipc_socket or not self.mpv_process:
-            logger.warning(f"Cannot send command {command}: no active mpv process")
-            return
+        sock = self._ipc_socket
+        if not sock or not self.mpv_process:
+            logger.debug(f"Cannot send command {command}: no active mpv process")
+            return None
 
-        try:
-            # Build and send JSON command
-            cmd_json = json.dumps({"command": command}) + "\n"
-            self._ipc_socket.sendall(cmd_json.encode('utf-8'))
-
-            # Set non-blocking to read available responses without hanging
-            self._ipc_socket.setblocking(False)
+        with self._ipc_lock:
+            self._req_id += 1
+            rid = self._req_id
             try:
-                response = self._ipc_socket.recv(4096).decode('utf-8')
-                logger.debug(f"Sent command {command}, response: {response.strip()}")
-            except BlockingIOError:
-                # No immediate response available, that's okay
-                logger.debug(f"Sent command {command}, no immediate response")
-            finally:
-                # Restore blocking mode
-                self._ipc_socket.setblocking(True)
+                payload = json.dumps({"command": command, "request_id": rid}) + "\n"
+                sock.sendall(payload.encode("utf-8"))
+            except OSError as e:
+                logger.warning(f"Failed to send mpv command {command}: {e}")
+                return None
 
-        except (socket.error, BrokenPipeError) as e:
-            logger.warning(f"Failed to send mpv command {command}: {e}")
-        except Exception as e:
-            logger.error(f"Unexpected error sending mpv command {command}: {e}")
+            end = time.monotonic() + timeout
+            while True:
+                while b"\n" in self._ipc_buf:
+                    raw, self._ipc_buf = self._ipc_buf.split(b"\n", 1)
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if msg.get("request_id") == rid:
+                        return msg
+                    # Otherwise an async event or another reply: ignore.
 
-    def _download_audio_background(self, video_id: str) -> None:
-        """Start background download of audio file.
-
-        Args:
-            video_id: YouTube video ID to download
-        """
-        # Start download in background thread
-        thread = threading.Thread(
-            target=self._download_audio,
-            args=(video_id,),
-            daemon=True,
-            name=f"download-{video_id}"
-        )
-        thread.start()
-
-    def _download_audio(self, video_id: str) -> None:
-        """Download full audio file to cache.
-
-        Args:
-            video_id: YouTube video ID to download
-        """
-        try:
-            # Check if already cached
-            if self.file_cache.get_path(video_id):
-                logger.debug(f"Audio already cached: {video_id}")
-                return
-
-            # Create temp file for download in the same directory as cache
-            temp_file = self.file_cache.cache_dir / f"{video_id}.tmp.m4a"
-            temp_file.parent.mkdir(parents=True, exist_ok=True)
-
-            youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-
-            logger.info(f"Downloading audio for {video_id}")
-
-            # Download using yt-dlp with concurrent fragments for speed
-            result = subprocess.run(
-                [
-                    "yt-dlp",
-                    "-f", "bestaudio",
-                    "--concurrent-fragments", "4",
-                    "-o", str(temp_file),
-                    youtube_url
-                ],
-                capture_output=True,
-                text=True,
-                timeout=300  # 5 minute timeout
-            )
-
-            if result.returncode == 0 and temp_file.exists():
-                # Move to cache
-                self.file_cache.set(video_id, temp_file)
-                logger.info(f"Audio cached successfully: {video_id}")
-            else:
-                logger.warning(f"Failed to download audio for {video_id}: {result.stderr}")
-                # Clean up temp file
-                if temp_file.exists():
-                    temp_file.unlink()
-
-        except subprocess.TimeoutExpired:
-            logger.error(f"Download timeout for {video_id}")
-            # Clean up temp file
-            temp_file = self.file_cache.cache_dir / f"{video_id}.tmp.m4a"
-            if temp_file.exists():
-                temp_file.unlink()
-        except Exception as e:
-            logger.error(f"Download error for {video_id}: {type(e).__name__}: {e}")
-            # Clean up temp file
-            temp_file = self.file_cache.cache_dir / f"{video_id}.tmp.m4a"
-            if temp_file.exists():
-                temp_file.unlink()
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    sock.settimeout(remaining)
+                    chunk = sock.recv(65536)
+                except (socket.timeout, TimeoutError):
+                    return None
+                except OSError as e:
+                    logger.warning(f"IPC recv failed for {command}: {e}")
+                    return None
+                if not chunk:
+                    return None
+                self._ipc_buf += chunk
