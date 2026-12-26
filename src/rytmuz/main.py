@@ -618,14 +618,23 @@ class RytmuzApp(App):
             now_playing = self.query_one("#now-playing", Label)
             now_playing.update(msg)
 
+        def set_loading(on: bool):
+            # Overlay an animated loading indicator on the thumbnail area while
+            # the next track downloads. The previous track keeps playing until
+            # the new one is ready, so the spinner (not a frozen thumbnail)
+            # signals that work is happening.
+            self.query_one("#player-content").loading = on
+
         def log_msg(msg):
             self.call_from_thread(self.log, msg)
 
         log_msg(f"Starting playback: '{title}' (video_id={video_id})")
         self.call_from_thread(update_status, _("loading_title", title=title))
+        self.call_from_thread(set_loading, True)
 
         try:
-            # Download and display thumbnail at calculated size
+            # Download and display thumbnail at calculated size. It stays
+            # hidden behind the loading overlay until playback starts.
             log_msg(f"Downloading thumbnail (width={thumb_width})")
             thumbnail = download_thumbnail(thumbnail_url, max_width=thumb_width)
 
@@ -640,18 +649,21 @@ class RytmuzApp(App):
 
             def on_playback_error(reason: str):
                 log_msg(f"Playback failed (video_id={video_id}): {reason}")
+                self.call_from_thread(set_loading, False)
                 self.call_from_thread(
                     update_status, _("error", error=reason)
                 )
 
             self.player.play(video_id, on_error=on_playback_error)
             self.call_from_thread(update_status, _("playing_title", title=title))
+            self.call_from_thread(set_loading, False)
             log_msg("Playback started successfully")
 
             # Add to history
             self.history.add(video_data)
             log_msg("Added to play history")
         except Exception as e:
+            self.call_from_thread(set_loading, False)
             log_msg(f"Playback error: {type(e).__name__}: {e}")
             self.call_from_thread(update_status, _("error", error=str(e)))
 
