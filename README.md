@@ -106,6 +106,8 @@ These optional environment variables tune behavior:
 | `RYTMUZ_RECENT_COUNT` | `50` | How many recently played songs to keep and show |
 | `RYTMUZ_CACHE_MAX_FILES` | `100` | Maximum number of downloaded audio files to cache |
 | `RYTMUZ_CACHE_MAX_SIZE_MB` | `500` | Maximum total size of the audio cache, in megabytes |
+| `RYTMUZ_THUMB_MAX_FILES` | auto | Max cached thumbnails; defaults to cover `RYTMUZ_RECENT_COUNT` + headroom |
+| `RYTMUZ_THUMB_MAX_SIZE_MB` | auto | Max thumbnail cache size; defaults to scale with the file cap |
 | `RYTMUZ_CACHE_DIR` | XDG cache dir | Where cache and history are stored |
 
 ```bash

@@ -160,19 +160,36 @@ class ThumbnailCache:
         self,
         cache_dir: str | None = None,
         ttl: int = 604800,
-        max_files: int = 200,
-        max_size_mb: int = 50
+        max_files: int | None = None,
+        max_size_mb: int | None = None
     ):
         """Initialize thumbnail cache.
 
         Args:
             cache_dir: Directory to store cached thumbnails (defaults to XDG cache dir/thumbnails)
             ttl: Time to live in seconds (default: 7 days)
-            max_files: Maximum number of files to cache (default: 200)
-            max_size_mb: Maximum cache size in megabytes (default: 50)
+            max_files: Maximum number of files to cache. Defaults to covering
+                the recent list (RYTMUZ_RECENT_COUNT) plus the search view, or
+                RYTMUZ_THUMB_MAX_FILES.
+            max_size_mb: Maximum cache size in megabytes, scaled to match
+                max_files so it won't evict before the file cap; or
+                RYTMUZ_THUMB_MAX_SIZE_MB.
         """
         if cache_dir is None:
             cache_dir = str(Path(DEFAULT_CACHE_ROOT) / "thumbnails")
+
+        # Auto-scale the file cap so every recent-list thumbnail fits, with
+        # headroom for the ~20 results of the current search view. (The 50
+        # mirrors the RYTMUZ_RECENT_COUNT default in history.py; even if they
+        # drift, the 200 floor covers recent lists up to 150.)
+        recent_count = _env_int("RYTMUZ_RECENT_COUNT", 50)
+        if max_files is None:
+            max_files = _env_int("RYTMUZ_THUMB_MAX_FILES", max(200, recent_count + 50))
+        if max_size_mb is None:
+            # Thumbnails are small JPEGs (~10-30 KB); budget ~100 KB each so
+            # the size cap never bites before the file cap.
+            max_size_mb = _env_int("RYTMUZ_THUMB_MAX_SIZE_MB", max(50, max_files // 10))
+
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.metadata_file = self.cache_dir / "metadata.json"
