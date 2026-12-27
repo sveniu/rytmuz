@@ -555,12 +555,16 @@ class RytmuzApp(App):
             # Hide loading indicator, show results
             def show_results():
                 self.query_one("#loading-container").add_class("hidden")
-                self.query_one("#results-container").remove_class("hidden")
+                results_container = self.query_one("#results-container")
+                results_container.remove_class("hidden")
+                # Keep a spinner over the results while thumbnails render; this
+                # hands off from the search spinner so feedback is continuous
+                # through the (CPU-bound) thumbnail rendering that follows.
+                results_container.loading = True
                 results_grid = self.query_one("#results-grid", Vertical)
                 results_grid.remove_children()
                 results_grid.remove_class("hidden")
                 # Remove any empty state from recent songs view
-                results_container = self.query_one("#results-container")
                 try:
                     empty_state = results_container.query_one("#empty-state")
                     empty_state.remove()
@@ -571,6 +575,7 @@ class RytmuzApp(App):
 
             if not results:
                 def add_no_results():
+                    self.query_one("#results-container").loading = False
                     results_grid = self.query_one("#results-grid", Vertical)
                     results_grid.mount(Label(_("no_results")))
                 self.call_from_thread(add_no_results)
@@ -599,13 +604,17 @@ class RytmuzApp(App):
                         thumb_static.update(thumb)
                     except Exception as e:
                         self.log(f"Error updating thumbnail: {e}")
+                # Reveal the finished grid in one go
+                self.query_one("#results-container").loading = False
 
             self.call_from_thread(add_results)
 
         except Exception as e:
             def show_error():
                 self.query_one("#loading-container").add_class("hidden")
-                self.query_one("#results-container").remove_class("hidden")
+                results_container = self.query_one("#results-container")
+                results_container.remove_class("hidden")
+                results_container.loading = False
                 results_grid = self.query_one("#results-grid", Vertical)
                 results_grid.mount(Label(f"[red]{_('error', error=str(e))}[/red]"))
             self.call_from_thread(show_error)
