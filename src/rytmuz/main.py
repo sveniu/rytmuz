@@ -442,6 +442,10 @@ class RytmuzApp(App):
                 pass
 
         clear_results()
+        # Show a spinner while the worker downloads and renders thumbnails;
+        # rendering the recent list is CPU-bound and takes several seconds on
+        # slow terminals, so give immediate feedback that work is happening.
+        self.query_one("#results-container").loading = True
         self.load_recent_songs()
 
     @work(thread=True)
@@ -452,6 +456,7 @@ class RytmuzApp(App):
         if not recent_songs:
             def add_no_songs():
                 results_container = self.query_one("#results-container")
+                results_container.loading = False
                 # Hide the grid when empty
                 results_grid = self.query_one("#results-grid", Vertical)
                 results_grid.add_class("hidden")
@@ -483,6 +488,8 @@ class RytmuzApp(App):
                     thumb_static.update(thumb)
                 except Exception as e:
                     self.log(f"Error updating thumbnail: {e}")
+            # Reveal the finished grid in one go
+            self.query_one("#results-container").loading = False
 
         self.call_from_thread(add_cards)
 
