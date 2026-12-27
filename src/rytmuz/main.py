@@ -464,22 +464,27 @@ class RytmuzApp(App):
         terminal_width = self.size.width
         max_width = max(20, int(terminal_width / 2) - 4)
 
-        for song in recent_songs:
-            # Load thumbnail (synchronously in this worker thread)
-            thumbnail = download_thumbnail(song["thumbnail_url"], max_width=max_width)
+        # Prepare all thumbnails up front (cheap, disk-cached), then mount the
+        # cards in a single pass. Mounting one card at a time forces the
+        # auto-height grid to relayout and repaint every existing card on each
+        # mount, which is O(n^2) and dominates startup on slow terminals.
+        cards_and_thumbs = [
+            (ResultCard(song), download_thumbnail(song["thumbnail_url"], max_width=max_width))
+            for song in recent_songs
+        ]
 
-            async def add_card(s=song, thumb=thumbnail):
-                results_grid = self.query_one("#results-grid", Vertical)
-                card = ResultCard(s)
-                await results_grid.mount(card)
-                # Update thumbnail after card is mounted and composed
+        async def add_cards():
+            results_grid = self.query_one("#results-grid", Vertical)
+            await results_grid.mount_all(card for card, _ in cards_and_thumbs)
+            for card, thumb in cards_and_thumbs:
+                # Update thumbnail after the card is mounted and composed
                 try:
                     thumb_static = card.query_one(".card-thumbnail", Static)
                     thumb_static.update(thumb)
                 except Exception as e:
                     self.log(f"Error updating thumbnail: {e}")
 
-            self.call_from_thread(add_card)
+        self.call_from_thread(add_cards)
 
     def on_mount(self) -> None:
         """Called when app starts."""
@@ -568,22 +573,27 @@ class RytmuzApp(App):
             terminal_width = self.size.width
             max_width = max(20, int(terminal_width / 2) - 4)
 
-            for result in results:
-                # Load thumbnail (synchronously in this worker thread)
-                thumbnail = download_thumbnail(result["thumbnail_url"], max_width=max_width)
+            # Prepare all thumbnails up front, then mount the cards in a single
+            # pass. Mounting one card at a time forces the auto-height grid to
+            # relayout and repaint every existing card on each mount, which is
+            # O(n^2) and makes result rendering sluggish on slow terminals.
+            cards_and_thumbs = [
+                (ResultCard(result), download_thumbnail(result["thumbnail_url"], max_width=max_width))
+                for result in results
+            ]
 
-                async def add_result(r=result, thumb=thumbnail):
-                    results_grid = self.query_one("#results-grid", Vertical)
-                    card = ResultCard(r)
-                    await results_grid.mount(card)
-                    # Update thumbnail after card is mounted and composed
+            async def add_results():
+                results_grid = self.query_one("#results-grid", Vertical)
+                await results_grid.mount_all(card for card, _ in cards_and_thumbs)
+                for card, thumb in cards_and_thumbs:
+                    # Update thumbnail after the card is mounted and composed
                     try:
                         thumb_static = card.query_one(".card-thumbnail", Static)
                         thumb_static.update(thumb)
                     except Exception as e:
                         self.log(f"Error updating thumbnail: {e}")
 
-                self.call_from_thread(add_result)
+            self.call_from_thread(add_results)
 
         except Exception as e:
             def show_error():
